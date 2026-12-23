@@ -3086,13 +3086,12 @@ class Client(BasicClient):
             log.debug('Refreshing websocket session')
             await self.websocket.close()
             await self.websocket.run()
-            await self.rebind_epic_party_connection()
 
             await asyncio.sleep(2)
 
             await self._reconnect_to_party()
-        except AttributeError:
-            pass
+        except Exception as e:
+            log.debug(f'Failed to reconnect after auth refresh: {e}')
         finally:
             self._reconnecting_to_party = False
 
@@ -3284,9 +3283,30 @@ class Client(BasicClient):
             connection_id
         )
 
+        private_connection_id = self._get_private_connection_id(
+            connection_id
+        )
+
+        try:
+            summary = await self.http.epic_party_get_user()
+        except HTTPException as e:
+            log.debug(f'party summary failed: {e}')
+            return
+
+        current = summary.get('current') or {}
+        if current.get('id') != epic_party_id:
+            log.debug('epic party gone after STOMP reconnect')
+            await self.recreate_party_after_epic_disband(
+                'connection-rebind-gone', epic_party_id
+            )
+            return
+
         try:
             await self.http.epic_party_connect(
                 epic_party_id, public_connection_id
+            )
+            await self.http.epic_party_join(
+                epic_party_id, private_connection_id
             )
             log.debug(
                 'rebound connection after STOMP reconnect'
@@ -3298,12 +3318,11 @@ class Client(BasicClient):
             )
 
     async def send_eos_presence(self, raw_status: Optional[dict] = None) -> None:
-        connection_id = self.websocket.connection_id
-        if not connection_id:
-            return
+        public_connection_id = self.websocket.public_connection_id
+        private_connection_id = self.websocket.private_connection_id
 
-        public_connection_id = self.websocket.public_connection_id or connection_id  # noqa
-        private_connection_id = self.websocket.private_connection_id or connection_id  # noqa
+        if not public_connection_id or not private_connection_id:
+            return
 
         party_size = self.party.member_count if self.party else 1
         if raw_status and raw_status.get('Status'):
@@ -3369,39 +3388,38 @@ class Client(BasicClient):
             }
 
         try:
-            await self.http.eos_presence_send(connection_id, payload)
+            await self.http.eos_presence_send(
+                public_connection_id, payload
+            )
+            log.debug(
+                f'Uploaded public presence - {payload}'
+            )
         except HTTPException as e:
-            log.debug(f'Failed to send presence: {e}')
+            log.debug(
+                f'Failed to send public presence: {e}'
+            )
 
-        if public_connection_id != connection_id:
-            try:
-                await self.http.eos_presence_send(
-                    public_connection_id, payload
-                )
-                log.debug(
-                    f'Uploaded public presence - {payload}'
-                )
-            except HTTPException as e:
-                log.debug(
-                    f'Failed to send public presence: {e}'
-                )
-
-        if private_connection_id != connection_id:
-            try:
-                await self.http.eos_presence_send(
-                    private_connection_id, internal_presence, internal=True
-                )
-                log.debug(
-                    'Uploaded internal presence - '
-                    f'{internal_presence}'
-                )
-            except HTTPException as e:
-                log.debug(
-                    f'Failed to send internal presence: {e}'
-                )
+        try:
+            await self.http.eos_presence_send(
+                private_connection_id, internal_presence, internal=True
+            )
+            log.debug(
+                'Uploaded internal presence - '
+                f'{internal_presence}'
+            )
+        except HTTPException as e:
+            log.debug(
+                f'Failed to send internal presence: {e}'
+            )
 
     async def _create_epic_party(self, party_config: dict,
                                 priority: int = 0) -> Tuple[dict, str]:
+        if not self.websocket.connection_id:
+            await asyncio.wait_for(
+                self.websocket._ready_event.wait(),
+                timeout=15
+            )
+        
         connection_id = self.websocket.connection_id
         if not connection_id:
             raise RuntimeError(
@@ -3567,7 +3585,6 @@ class Client(BasicClient):
         if (
             self._join_party_lock.locked()
             or self._epic_party_recreate_in_flight
-            or self._reconnecting_to_party
         ):
             return
 
@@ -4245,8 +4262,13 @@ class Client(BasicClient):
                 self.user.id
             )
 
-        if data['current']:
-            party_data = data['current'][0]
+        if not data['current']:
+            await self._create_party()
+            return
+
+        party_data = data['current'][0]
+
+        if self.disable_epic_party_service:
             async with self._join_party_lock:
                 try:
                     await self._join_party(
@@ -4256,8 +4278,17 @@ class Client(BasicClient):
                 except Exception:
                     await self._create_party(acquire=False)
                     raise
-        else:
-            await self._create_party()
+            return
+
+        try:
+            if self.party is None or self.party.id != party_data['id']:
+                party = self.construct_party(party_data)
+                await party._update_members(party_data['members'])
+                self.party = party
+
+            await self.rebind_epic_party_connection()
+        except Exception as e:
+            log.debug(f'Failed to reconnect to epic party: {e}')
 
     async def _create_party(self,
                             config: Optional[dict] = None,
@@ -4274,22 +4305,11 @@ class Client(BasicClient):
                 cf = self.default_party_config.config
 
             epic_party_id = None
-            data = None
-            if (not self.disable_epic_party_service
-                    and self.websocket.connection_id is not None
-                    and self.auth.eas_access_token is not None):
-                try:
-                    data, epic_party_id = await self._create_epic_party(
-                        cf, priority=priority
-                    )
-                except Exception as e:
-                    log.debug(
-                        f'create failed ({e}), falling back '
-                        'to legacy party create'
-                    )
-                    data = None
-
-            if data is None:
+            if not self.disable_epic_party_service:
+                data, epic_party_id = await self._create_epic_party(
+                    cf, priority=priority
+                )
+            else:
                 while True:
                     try:
                         data = await self.http.party_create(

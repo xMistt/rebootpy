@@ -62,6 +62,9 @@ class WebsocketClient:
         self.wss_session = None
         self.websocket = None
         self.ws_task = None
+        self.heartbeat_task = None
+
+        self._restarting = False
 
         self.heartbeat_started = False
         self._ready_event = asyncio.Event()
@@ -84,7 +87,7 @@ class WebsocketClient:
         )
 
     async def send_heartbeat(self, delay: int) -> None:
-        while not self.websocket.closed:
+        while self.websocket is not None and not self.websocket.closed:
             await self.websocket.send_str("\n")
             await asyncio.sleep(delay)
 
@@ -116,7 +119,7 @@ class WebsocketClient:
             session_id = headers.get('session', '')
 
             delay = int(headers['heart-beat'].split(',')[1]) // 1000
-            self.client.loop.create_task(self.send_heartbeat(delay))
+            self.heartbeat_task = self.client.loop.create_task(self.send_heartbeat(delay))
 
             eas_n = str(random.randint(1, 0xffffffff))
             self._eas_public_sub_id = f'sub-eas-{eas_n}'
@@ -293,7 +296,7 @@ class WebsocketClient:
             data.get('statusCode') == 4019
         ):
             log.debug('STOMP authentication token is now invalid')
-            await self.restart()
+            self.client.loop.create_task(self.restart())
         elif (
             message_type == 'MESSAGE' and
             isinstance(data.get('type'), str) and
@@ -302,29 +305,38 @@ class WebsocketClient:
             asyncio.ensure_future(self.client._epic_party_poll())
 
     async def connect_to_websocket(self) -> None:
-        headers = {
-            'Authorization': f'Bearer {self.client.auth.eas_access_token}',
-            'Epic-Connect-Protocol': 'stomp',
-            "Sec-WebSocket-Protocol": "v10.stomp,v11.stomp,v12.stomp",
-            'Epic-Connect-Device-Id': " ",
-        }
-        async with self.wss_session.ws_connect(
-            "wss://connect.epicgames.dev/v2",
-            protocols=['stomp'],
-            headers=headers
-        ) as websocket:
-            self.websocket = websocket
-            connect_frame = (
-                "CONNECT\n"
-                "accept-version:1.0,1.1,1.2\n"
-                "heart-beat:30000,0\n"
-                f"authorization:Bearer {self.client.auth.eas_access_token}\n"
-                "\n\x00"
-            )
-            await websocket.send_str(connect_frame)
+        try:
+            headers = {
+                'Authorization': f'Bearer {self.client.auth.eas_access_token}',
+                'Epic-Connect-Protocol': 'stomp',
+                "Sec-WebSocket-Protocol": "v10.stomp,v11.stomp,v12.stomp",
+                'Epic-Connect-Device-Id': " ",
+            }
+            async with self.wss_session.ws_connect(
+                "wss://connect.epicgames.dev/v2",
+                protocols=['stomp'],
+                headers=headers
+            ) as websocket:
+                self.websocket = websocket
+                connect_frame = (
+                    "CONNECT\n"
+                    "accept-version:1.0,1.1,1.2\n"
+                    "heart-beat:30000,0\n"
+                    f"authorization:Bearer {self.client.auth.eas_access_token}\n"
+                    "\n\x00"
+                )
+                await websocket.send_str(connect_frame)
 
-            async for msg in websocket:
-                await self.parse_message(msg.data.decode())
+                async for msg in websocket:
+                    await self.parse_message(msg.data.decode())
+        except asyncio.CancelledError:
+            log.debug('STOMP connect task cancelled')
+            return
+        except Exception as e:
+            log.debug(f'Unknown STOMP websocket error: {e}')
+
+        log.debug('Disconnected from STOMP websocket, restarting now...')
+        self.client.loop.create_task(self.restart())
 
     async def run(self) -> None:
         log.debug('Starting STOMP websocket client')
@@ -343,28 +355,51 @@ class WebsocketClient:
 
     async def close(self) -> None:
         log.debug('Closing STOMP websocket client')
-        await self.websocket.close()
-        await self.wss_session.close()
 
         self.heartbeat_started = False
+        self._ready_event.clear()
+
+        tasks = [
+            self.ws_task,
+            self.heartbeat_task
+        ]
+        for task in tasks:
+            if task and task is not asyncio.current_task():
+                task.cancel()
+    
+        self.heartbeat_task = None
+        self.ws_task = None
+
+        if self.websocket is not None and not self.websocket.closed:
+            try:
+                await asyncio.wait_for(self.websocket.close(), timeout=1.0)
+            except Exception:
+                pass
+
+        self.websocket = None
+
+        if self.wss_session is not None:
+            await self.wss_session.close()
+
+            self.wss_session = None
+        
         self.connection_id = None
         self.public_connection_id = None
         self.private_connection_id = None
         self._eas_public_sub_id = None
         self._eas_private_sub_id = None
-        self._ready_event.clear()
 
     async def restart(self) -> None:
-        log.debug('Restarting STOMP websocket client')
-        await self.close()
+        if self._restarting or self.client._closing:
+            return
+        self._restarting = True
 
-        if self.ws_task:
-            self.ws_task.cancel()
-            try:
-                await self.ws_task
-            except asyncio.CancelledError:
-                pass
-            self.ws_task = None
-
-        await self.run()
-        await self.client.rebind_epic_party_connection()
+        try:
+            log.debug('Restarting STOMP websocket client')
+            await self.close()
+            await self.run()
+            await self.client.rebind_epic_party_connection()
+        except Exception as e:
+            log.debug(f'Failed to restart STOMP websocket client: {e}')
+        finally:
+            self._restarting = False
